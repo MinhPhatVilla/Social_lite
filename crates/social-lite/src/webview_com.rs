@@ -6,7 +6,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY,
     COREWEBVIEW2_PERMISSION_KIND_CAMERA, COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
     COREWEBVIEW2_PERMISSION_KIND_MICROPHONE, COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
-    COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+    COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DENY,
 };
 use webview2_com::{
     take_pwstr, CallDevToolsProtocolMethodCompletedHandler,
@@ -24,7 +24,7 @@ use crate::UserEvent;
 /// Attaches native WebView2 COM event handlers for:
 /// 1. Native Chromium network-level Ad & Tracker blocker (`WebResourceRequested`)
 /// 2. Fullscreen transitions (YouTube / Facebook video fullscreen)
-/// 3. Trusted permissions (Microphone, Camera, Notifications, Clipboard, Autoplay)
+/// 3. Trusted permissions (Microphone, Camera, Clipboard, Autoplay)
 /// 4. Live audio playback state (`IsDocumentPlayingAudioChanged`)
 ///
 /// Every asynchronous callback tags its event with `generation` so stale callbacks
@@ -102,7 +102,7 @@ pub fn attach_com_handlers(
         )
     };
 
-    // 3. Trusted permission handler (Microphone/Camera for Zalo & Messenger calls, Notifications, Clipboard)
+    // 3. Never let a site open a system notification or permission prompt.
     let mut perm_token = EventRegistrationToken::default();
     let _ = unsafe {
         core.add_PermissionRequested(
@@ -110,6 +110,11 @@ pub fn attach_com_handlers(
                 let Some(args) = args else {
                     return Ok(());
                 };
+                let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+                args.PermissionKind(&mut kind)?;
+                if kind == COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS {
+                    return args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                }
                 let mut uri_ptr = PWSTR::null();
                 if args.Uri(&mut uri_ptr).is_ok() {
                     let uri = take_pwstr(uri_ptr);
@@ -117,13 +122,10 @@ pub fn attach_com_handlers(
                         if app.uses_trusted_permissions()
                             && host_matches_any(&host, TRUSTED_PERMISSION_DOMAINS)
                         {
-                            let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
-                            if args.PermissionKind(&mut kind).is_ok()
-                                && (kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE
-                                    || kind == COREWEBVIEW2_PERMISSION_KIND_CAMERA
-                                    || kind == COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS
-                                    || kind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ
-                                    || kind == COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY)
+                            if kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE
+                                || kind == COREWEBVIEW2_PERMISSION_KIND_CAMERA
+                                || kind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ
+                                || kind == COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY
                             {
                                 let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
                             }

@@ -107,12 +107,6 @@ impl AppId {
         matches!(self, Self::YouTube | Self::Spotify)
     }
 
-    /// Show Windows tray balloon popups only for realtime messaging apps (Zalo & Messenger)
-    /// to avoid noisy YouTube/Facebook notification spam.
-    pub const fn notify_balloon(self) -> bool {
-        matches!(self, Self::Zalo | Self::Messenger)
-    }
-
     pub const fn auto_sleep_after_secs(self) -> Option<u64> {
         match self {
             Self::Zalo | Self::Messenger | Self::Sheets | Self::ChatGpt | Self::Gmail => None,
@@ -346,7 +340,7 @@ pub const ALLOWED_ALL_IDB_DOMAINS: &[&str] = &[
     "threads.com",
 ];
 
-/// Trusted origins auto-granted Microphone/Camera/Notification/Clipboard permissions inside Social Lite.
+/// Trusted origins for calls, clipboard and autoplay. Web notifications stay disabled.
 pub const TRUSTED_PERMISSION_DOMAINS: &[&str] = &[
     "zalo.me",
     "zaloapp.com",
@@ -435,7 +429,6 @@ mod tests {
             assert!(!app.is_restorable_url("https://accounts.google.com/login/"));
             if index >= 4 {
                 assert!(!app.uses_trusted_permissions());
-                assert!(!app.notify_balloon());
             }
         }
         assert_eq!(AppId::from_key("10"), None);
@@ -510,12 +503,7 @@ mod tests {
     }
 
     #[test]
-    fn test_sleep_and_notification_policies() {
-        assert!(AppId::Zalo.notify_balloon());
-        assert!(AppId::Messenger.notify_balloon());
-        assert!(!AppId::YouTube.notify_balloon());
-        assert!(!AppId::Facebook.notify_balloon());
-
+    fn test_sleep_policies() {
         assert_eq!(AppId::Zalo.auto_sleep_after_secs(), None);
         assert_eq!(AppId::Messenger.auto_sleep_after_secs(), None);
         assert_eq!(AppId::Facebook.auto_sleep_after_secs(), Some(120));

@@ -21,10 +21,11 @@ use lite_core::updater::{self, ReleaseInfo, UpdateConfig};
 use lite_core::{
     acquire_single_instance_mutex, cleanup_user_data, ensure_ntfs_compression_async,
     get_dir_size_bytes, get_total_ram_mb, is_startup_enabled, load_app_icon,
-    open_in_default_browser, parse_unread_count, remove_tray_icon, setup_tray_icon,
+    open_in_default_browser, remove_tray_icon, setup_tray_icon,
     show_tray_balloon, show_webview2_missing_dialog, to_wide, toggle_startup,
-    trim_all_processes_memory, update_tray_tooltip, CleanupMode,
+    trim_all_processes_memory, CleanupMode,
 };
+use sidebar::update_bar::Panel;
 use sidebar::{NativeChrome, NativeUiSnapshot, SIDEBAR_LOGICAL_WIDTH};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, StartCause, WindowEvent};
@@ -46,7 +47,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallWindowProcW, CreatePopupMenu, DestroyMenu, GetClientRect, GetCursorPos,
     IsIconic, MessageBoxW, PostMessageW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow,
     SetWindowLongPtrW, ShowWindow, TrackPopupMenu, GWLP_WNDPROC, ICON_BIG, ICON_SMALL, IDYES,
-    MB_ICONERROR, MB_ICONINFORMATION, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    MB_ICONINFORMATION, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
     WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETICON, WM_USER, WNDPROC,
 };
@@ -71,14 +72,15 @@ pub enum UserEvent {
     TrimRamNow,
     CleanDiskStorage,
     CheckForUpdates,
-    NotifyUpdateAvailable,
-    PromptInstallUpdate,
-    NotifyUpToDate,
-    NotifyUpdateError,
+    AutoCheck,
+    UpdateChecked(Result<Option<ReleaseInfo>, String>),
+    InstallUpdate(String),
+    DismissUpdate,
+    DownloadFinished(Result<Vec<u8>, String>),
     ToggleStartup,
     ExitApp,
     MaintenanceTick,
-    TitleChanged(AppId, u64, u32),
+    UnreadChanged(AppId, u64, u32),
     AudioStateChanged(AppId, u64, bool),
     FullscreenChanged(AppId, u64, bool),
     TabSuspended(AppId, u64, bool),
@@ -133,7 +135,6 @@ static PENDING_TAB_SWITCH: AtomicU8 = AtomicU8::new(u8::MAX);
 static EVENT_PROXY: OnceLock<EventLoopProxy<UserEvent>> = OnceLock::new();
 static USER_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 static LATEST_UPDATE: Mutex<Option<ReleaseInfo>> = Mutex::new(None);
-static LAST_UPDATE_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
 /// Serializes rapid tab switches while a WebView2 controller is initializing on the UI thread
 /// (prevents nested Win32 modal-loop re-entrancy bugs and Z-order overlap).
@@ -156,6 +157,8 @@ fn shared_browser_args() -> String {
         "--disk-cache-size=62914560",
         "--media-cache-size=41943040",
         "--disable-background-networking",
+        // Silence sites even if a previous build granted notification permission.
+        "--disable-notifications",
         "--disable-crash-reporter",
         "--disable-component-update",
         "--disable-domain-reliability",
@@ -227,6 +230,22 @@ impl TabState {
         }
     }
 
+    fn displayed_unread(&self) -> u32 {
+        if self.webview.is_some() && !self.suspended {
+            self.unread
+        } else {
+            0
+        }
+    }
+
+    fn set_unread(&mut self, generation: u64, count: u32) -> bool {
+        if self.webview.is_none() || self.generation != generation || self.unread == count {
+            return false;
+        }
+        self.unread = count;
+        !self.suspended
+    }
+
     /// Drops the underlying WebView2 controller cleanly back to 0 MB.
     /// When `preserve_url` is true, reads the current URL natively via COM (works even while suspended)
     /// and saves it if it is a valid platform URL so reopening resumes where the user left off.
@@ -257,6 +276,9 @@ struct HubState {
     active: Option<AppId>,
     fullscreen: bool,
     last_ram_mb: f64,
+    panel: Panel,
+    checking: bool,
+    deferred: Option<String>,
 }
 
 impl HubState {
@@ -267,6 +289,31 @@ impl HubState {
             active: None,
             fullscreen: false,
             last_ram_mb: 0.0,
+            panel: Panel::Hidden,
+            checking: false,
+            deferred: None,
+        }
+    }
+
+    fn finish_check(&mut self, result: Result<Option<ReleaseInfo>, String>) {
+        self.checking = false;
+        let manual = self.panel == Panel::Checking;
+        match result {
+            Ok(Some(info)) if manual || self.deferred.as_ref() != Some(&info.tag) => {
+                self.panel = Panel::Offer(info);
+            }
+            Ok(None) if manual => self.panel = Panel::Current,
+            Err(error) if manual => self.panel = Panel::Failed(error),
+            _ => {}
+        }
+    }
+
+    fn dismiss_update(&mut self) {
+        if let Panel::Offer(info) = &self.panel {
+            self.deferred = Some(info.tag.clone());
+        }
+        if !matches!(self.panel, Panel::Downloading(_) | Panel::Checking) {
+            self.panel = Panel::Hidden;
         }
     }
 
@@ -274,13 +321,6 @@ impl HubState {
         self.tabs
             .iter()
             .any(|t| t.webview.is_some() && t.playing_audio)
-    }
-
-    fn total_chat_unread(&self) -> (u32, u32) {
-        (
-            self.tabs[AppId::Zalo.index()].unread,
-            self.tabs[AppId::Messenger.index()].unread,
-        )
     }
 
     fn sync_chrome(&self, window: &Window, chrome: &NativeChrome) {
@@ -294,7 +334,7 @@ impl HubState {
             loaded: AppId::ALL.map(|app| self.tabs[app.index()].webview.is_some()),
             sleeping: AppId::ALL.map(|app| self.tabs[app.index()].suspended),
             audio: AppId::ALL.map(|app| self.tabs[app.index()].playing_audio),
-            unread: AppId::ALL.map(|app| self.tabs[app.index()].unread),
+            unread: AppId::ALL.map(|app| self.tabs[app.index()].displayed_unread()),
             active_muted,
             adblock_enabled: adblock::is_adblock_enabled(),
             blocked_count: adblock::blocked_count(),
@@ -304,36 +344,20 @@ impl HubState {
         chrome.update_state(snapshot);
     }
 
-    fn update_window_and_tray_title(&self, window: &Window, hwnd: HWND) {
-        let (zalo_unread, msg_unread) = self.total_chat_unread();
-        let total = zalo_unread + msg_unread;
-        let win_title = if total > 0 {
-            format!("({}) Social Lite", total)
-        } else {
-            "Social Lite".to_string()
-        };
-        window.set_title(&win_title);
-
-        let tip = if total > 0 {
-            format!(
-                "Social Lite - Zalo: {} | Messenger: {} (Alt + X)",
-                zalo_unread, msg_unread
-            )
-        } else {
-            "Social Lite • 10 ứng dụng • Alt + X".to_string()
-        };
-        unsafe {
-            update_tray_tooltip(hwnd, TRAY_UID, &tip);
-        }
-    }
-
     fn apply_layout(&self, window: &Window, hwnd: HWND, chrome: &NativeChrome) {
-        let (sidebar_w, total_w, total_h, content_rect) =
+        let (sidebar_w, total_w, total_h, mut content_rect) =
             compute_layout_metrics(window, hwnd, self.fullscreen);
         let show_welcome = self
             .active
             .is_none_or(|a| self.tabs[a.index()].webview.is_none());
-        chrome.apply_layout(sidebar_w, total_w, total_h, self.fullscreen, show_welcome);
+        let width = (total_w - sidebar_w).max(1);
+        let top = chrome.updates.place(&self.panel, sidebar_w, width,
+            window.scale_factor() as f32, self.fullscreen);
+        if top > 0 {
+            content_rect.position = PhysicalPosition::new(sidebar_w, top).into();
+            content_rect.size = PhysicalSize::new(width, (total_h - top).max(1)).into();
+        }
+        chrome.apply_layout(sidebar_w, total_w, total_h, self.fullscreen, show_welcome, top);
 
         for app in AppId::ALL {
             if let Some(ref wv) = self.tabs[app.index()].webview {
@@ -357,7 +381,6 @@ fn spawn_app_webview(
     visible: bool,
 ) -> Result<WebView, wry::Error> {
     let (_, _, _, content_rect) = compute_layout_metrics(window, hwnd, false);
-    let title_proxy = proxy.clone();
     let ipc_proxy = proxy.clone();
     let popup_proxy = proxy.clone();
 
@@ -372,6 +395,9 @@ fn spawn_app_webview(
     for script in app.init_scripts() {
         builder = builder.with_initialization_script(script);
     }
+    let badge_script = include_str!("badges.js").replace("__SERVICE__", app.key());
+    // Install before page scripts use the Badging API. The script ignores child frames.
+    builder = builder.with_initialization_script_for_main_only(&badge_script, false);
     if !adblock::is_adblock_enabled() {
         builder = builder
             .with_initialization_script("if (window.__slSetAdBlock) window.__slSetAdBlock(false);");
@@ -388,14 +414,15 @@ fn spawn_app_webview(
     ) {
         builder = builder.with_navigation_handler(move |url| route_link(app, &url));
     }
-    if app == AppId::Threads {
-        let nav_proxy = proxy.clone();
-        builder = builder.with_on_page_load_handler(move |event, _| {
-            if matches!(event, wry::PageLoadEvent::Started) {
+    let nav_proxy = proxy.clone();
+    builder = builder.with_on_page_load_handler(move |event, _| {
+        if matches!(event, wry::PageLoadEvent::Started) {
+            let _ = nav_proxy.send_event(UserEvent::UnreadChanged(app, generation, 0));
+            if app == AppId::Threads {
                 let _ = nav_proxy.send_event(UserEvent::ThreadsReading(generation, false));
             }
-        });
-    }
+        }
+    });
     let wv = builder
         .with_ipc_handler(move |req| match req.body().as_str() {
             "threads:reading" | "threads:editing" if app == AppId::Threads => {
@@ -408,7 +435,15 @@ fn spawn_app_webview(
                 let _ = ipc_proxy.send_event(UserEvent::ReloadActiveTab);
             }
             body => {
-                if let Some(target) = body.strip_prefix("switch:").and_then(AppId::from_key) {
+                if let Some(count) = body.strip_prefix("unread:").and_then(|n| n.parse::<u32>().ok()) {
+                    if req.uri().scheme_str() == Some("https")
+                        && app.is_allowed_in_app_url(&req.uri().to_string())
+                    {
+                        let _ = ipc_proxy.send_event(UserEvent::UnreadChanged(
+                            app, generation, count,
+                        ));
+                    }
+                } else if let Some(target) = body.strip_prefix("switch:").and_then(AppId::from_key) {
                     request_tab_switch(target);
                 }
             }
@@ -422,14 +457,6 @@ fn spawn_app_webview(
                 }
             }
             route_link(app, &url)
-        })
-        .with_document_title_changed_handler(move |title: String| {
-            let unread = if app.notify_balloon() || app == AppId::Gmail {
-                parse_unread_count(&title)
-            } else {
-                0
-            };
-            let _ = title_proxy.send_event(UserEvent::TitleChanged(app, generation, unread));
         })
         .build_as_child(window)?;
 
@@ -935,13 +962,8 @@ fn main() {
                     freed_mb, remain_mb
                 ),
             );
-        } else if let Some(ref tag) = updated_to_tag {
-            show_tray_balloon(
-                hwnd,
-                TRAY_UID,
-                "Social Lite - Cập nhật thành công!",
-                &format!("Bạn đang sử dụng phiên bản mới nhất {}.", tag),
-            );
+        } else if updated_to_tag.is_some() {
+            state.panel = Panel::Updated(updater::release_notes(include_str!("../../../RELEASE.md")));
         }
     }
 
@@ -950,18 +972,7 @@ fn main() {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(12));
         loop {
-            if let Ok(Some(info)) = updater::check_latest_release(&UPDATE_CONFIG) {
-                let is_new_notice = if let Ok(mut guard) = LATEST_UPDATE.lock() {
-                    let changed = guard.as_ref().map(|g| g.tag.as_str()) != Some(info.tag.as_str());
-                    *guard = Some(info);
-                    changed
-                } else {
-                    false
-                };
-                if is_new_notice {
-                    let _ = update_proxy.send_event(UserEvent::NotifyUpdateAvailable);
-                }
-            }
+            if update_proxy.send_event(UserEvent::AutoCheck).is_err() { break; }
             std::thread::sleep(Duration::from_secs(6 * 3600));
         }
     });
@@ -1121,7 +1132,6 @@ fn main() {
                     }
                     let (_, total_mb) = get_total_ram_mb();
                     state.last_ram_mb = total_mb;
-                    state.update_window_and_tray_title(&window, hwnd);
                     state.sync_chrome(&window, &chrome);
 
                     // Flush any rapid tab click queued while WebView2 was initializing
@@ -1183,19 +1193,7 @@ fn main() {
                     }
                     let (_, total_mb) = get_total_ram_mb();
                     state.last_ram_mb = total_mb;
-                    state.update_window_and_tray_title(&window, hwnd);
                     state.sync_chrome(&window, &chrome);
-                    unsafe {
-                        show_tray_balloon(
-                            hwnd,
-                            TRAY_UID,
-                            "Social Lite - Đã đóng tab tiết kiệm RAM",
-                            &format!(
-                                "Đã giải phóng hoàn toàn tab {} về 0 MB (bấm lại icon để mở).",
-                                target.name()
-                            ),
-                        );
-                    }
                 }
                 UserEvent::UnloadAllInactive => {
                     let mut unloaded = Vec::new();
@@ -1222,7 +1220,6 @@ fn main() {
                     let (_, total_mb) = get_total_ram_mb();
                     state.last_ram_mb = total_mb;
                     state.apply_layout(&window, hwnd, &chrome);
-                    state.update_window_and_tray_title(&window, hwnd);
                     state.sync_chrome(&window, &chrome);
 
                     let detail = if unloaded.is_empty() {
@@ -1417,6 +1414,7 @@ fn main() {
                     }
                 }
                 UserEvent::CleanDiskStorage => {
+                    if matches!(state.panel, Panel::Downloading(_)) { return; }
                     if !confirm_work(hwnd, &state, None) { return; }
                     if let Ok(exe) = env::current_exe() {
                         if Command::new(exe).arg("--clean-safe").spawn().is_err() { return; }
@@ -1430,136 +1428,78 @@ fn main() {
                         *control_flow = ControlFlow::Exit;
                     }
                 }
-                UserEvent::CheckForUpdates => {
-                    if IS_UPDATING.load(Ordering::Relaxed) {
-                        unsafe {
-                            show_tray_balloon(
-                                hwnd,
-                                TRAY_UID,
-                                "Social Lite - Đang cập nhật",
-                                "Đang tải bản cập nhật từ GitHub, vui lòng chờ giây lát...",
-                            );
+                event @ (UserEvent::CheckForUpdates | UserEvent::AutoCheck) => {
+                    let manual = matches!(event, UserEvent::CheckForUpdates);
+                    if manual {
+                        if state.fullscreen {
+                            state.fullscreen = false;
+                            window.set_fullscreen(None);
                         }
-                    } else if LATEST_UPDATE.lock().ok().and_then(|g| g.clone()).is_some() {
-                        let _ = proxy.send_event(UserEvent::PromptInstallUpdate);
-                    } else {
-                        unsafe {
-                            show_tray_balloon(
-                                hwnd,
-                                TRAY_UID,
-                                "Social Lite - Kiểm tra cập nhật",
-                                "Đang kiểm tra phiên bản mới nhất trên GitHub...",
-                            );
+                        if !IS_WINDOW_VISIBLE.load(Ordering::Relaxed) || window.is_minimized() {
+                            show_window_gracefully(&window, hwnd, &mut state, &chrome);
                         }
-                        let check_proxy = proxy.clone();
-                        std::thread::spawn(move || {
-                            match updater::check_latest_release(&UPDATE_CONFIG) {
-                                Ok(Some(info)) => {
-                                    if let Ok(mut guard) = LATEST_UPDATE.lock() {
-                                        *guard = Some(info);
-                                    }
-                                    let _ = check_proxy.send_event(UserEvent::PromptInstallUpdate);
-                                }
-                                Ok(None) => {
-                                    let _ = check_proxy.send_event(UserEvent::NotifyUpToDate);
-                                }
-                                Err(err) => {
-                                    if let Ok(mut guard) = LAST_UPDATE_ERROR.lock() {
-                                        *guard = Some(err);
-                                    }
-                                    let _ = check_proxy.send_event(UserEvent::NotifyUpdateError);
-                                }
+                    }
+                    if matches!(state.panel, Panel::Downloading(_)) { return; }
+                    if manual {
+                        state.panel = Panel::Checking;
+                        state.apply_layout(&window, hwnd, &chrome);
+                    } else if !matches!(state.panel, Panel::Hidden | Panel::Current | Panel::Updated(_)) {
+                        return;
+                    }
+                    if state.checking { return; }
+                    state.checking = true;
+                    let check_proxy = proxy.clone();
+                    std::thread::spawn(move || {
+                        let result = updater::check_latest_release(&UPDATE_CONFIG);
+                        let _ = check_proxy.send_event(UserEvent::UpdateChecked(result));
+                    });
+                }
+                UserEvent::UpdateChecked(result) => {
+                    if let Ok(latest) = &result {
+                        if let Ok(mut cache) = LATEST_UPDATE.lock() {
+                            *cache = latest.clone();
+                        }
+                    }
+                    let previous = state.panel.clone();
+                    state.finish_check(result);
+                    if state.panel != previous {
+                        state.apply_layout(&window, hwnd, &chrome);
+                    }
+                }
+                UserEvent::DismissUpdate => {
+                    state.dismiss_update();
+                    state.apply_layout(&window, hwnd, &chrome);
+                    if let Some(wv) = state.active.and_then(|app| state.tabs[app.index()].webview.as_ref()) {
+                        let _ = wv.focus();
+                    }
+                }
+                UserEvent::InstallUpdate(tag) => {
+                    let Panel::Offer(info) = &state.panel else { return };
+                    if tag != info.tag { return; }
+                    let info = info.clone();
+                    state.panel = Panel::Downloading(info.clone());
+                    state.apply_layout(&window, hwnd, &chrome);
+                    let dl_proxy = proxy.clone();
+                    std::thread::spawn(move || {
+                        let result = updater::download_update(&UPDATE_CONFIG, &info);
+                        let _ = dl_proxy.send_event(UserEvent::DownloadFinished(result));
+                    });
+                }
+                UserEvent::DownloadFinished(result) => {
+                    let Panel::Downloading(info) = state.panel.clone() else { return };
+                    match result {
+                        Err(error) => state.panel = Panel::Failed(error),
+                        Ok(_) if !confirm_work(hwnd, &state, None) => state.panel = Panel::Offer(info),
+                        Ok(bytes) => match updater::install_update(&info, &bytes) {
+                            Ok(()) => {
+                                IS_UPDATING.store(true, Ordering::Relaxed);
+                                let _ = proxy.send_event(UserEvent::ExitApp);
+                                return;
                             }
-                        });
+                            Err(error) => state.panel = Panel::Failed(error),
+                        },
                     }
-                }
-                UserEvent::NotifyUpdateAvailable => {
-                    if let Some(info) = LATEST_UPDATE.lock().ok().and_then(|g| g.clone()) {
-                        unsafe {
-                            show_tray_balloon(
-                                hwnd,
-                                TRAY_UID,
-                                &format!("Social Lite có bản mới {}!", info.tag),
-                                "Chuột phải vào icon Social Lite dưới khay hệ thống -> Cập nhật bản mới để tự nâng cấp.",
-                            );
-                        }
-                    }
-                }
-                UserEvent::PromptInstallUpdate => {
-                    if let Some(info) = LATEST_UPDATE.lock().ok().and_then(|g| g.clone()) {
-                        let title = to_wide("Social Lite - Có phiên bản mới trên GitHub");
-                        let body = to_wide(&format!(
-                            "Đã có phiên bản mới: Social Lite {} (bạn đang dùng v{}).\n\nBạn có muốn tự động tải về từ GitHub và cập nhật ngay bây giờ không?\n(Ứng dụng sẽ tự khởi động lại trong vài giây và giữ nguyên phiên đăng nhập)",
-                            info.tag,
-                            updater::CURRENT_VERSION
-                        ));
-                        let choice = unsafe {
-                            MessageBoxW(
-                                hwnd,
-                                body.as_ptr(),
-                                title.as_ptr(),
-                                MB_YESNO | MB_ICONINFORMATION,
-                            )
-                        };
-                        if choice == IDYES && confirm_work(hwnd, &state, None) {
-                            IS_UPDATING.store(true, Ordering::Relaxed);
-                            unsafe {
-                                show_tray_balloon(
-                                    hwnd,
-                                    TRAY_UID,
-                                    "Social Lite - Đang tải cập nhật",
-                                    &format!("Đang tải Social Lite {} từ GitHub Releases...", info.tag),
-                                );
-                            }
-                            let dl_proxy = proxy.clone();
-                            std::thread::spawn(move || {
-                                match updater::download_and_apply_update(&UPDATE_CONFIG, &info) {
-                                    Ok(exe_path) => {
-                                        let _ = Command::new(exe_path)
-                                            .args(["--updated-to", &info.tag])
-                                            .spawn();
-                                        let _ = dl_proxy.send_event(UserEvent::ExitApp);
-                                    }
-                                    Err(err) => {
-                                        IS_UPDATING.store(false, Ordering::Relaxed);
-                                        if let Ok(mut guard) = LAST_UPDATE_ERROR.lock() {
-                                            *guard = Some(err);
-                                        }
-                                        let _ = dl_proxy.send_event(UserEvent::NotifyUpdateError);
-                                    }
-                                }
-                            });
-                        }
-                    }
-                }
-                UserEvent::NotifyUpToDate => unsafe {
-                    show_tray_balloon(
-                        hwnd,
-                        TRAY_UID,
-                        "Social Lite - Đã mới nhất",
-                        &format!(
-                            "Bạn đang sử dụng phiên bản mới nhất (v{}).",
-                            updater::CURRENT_VERSION
-                        ),
-                    );
-                },
-                UserEvent::NotifyUpdateError => {
-                    let err_msg = LAST_UPDATE_ERROR
-                        .lock()
-                        .ok()
-                        .and_then(|mut g| g.take())
-                        .unwrap_or_else(|| "Không kết nối được tới GitHub".to_string());
-                    let title = to_wide("Social Lite - Lỗi cập nhật");
-                    let body = to_wide(&format!(
-                        "Không thể tự động cập nhật ({}).\n\nBạn có muốn mở trang GitHub Releases trên trình duyệt để tải thủ công không?",
-                        err_msg
-                    ));
-                    let choice = unsafe {
-                        MessageBoxW(hwnd, body.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONERROR)
-                    };
-                    if choice == IDYES {
-                        open_in_default_browser(updater::RELEASES_PAGE_URL);
-                    }
+                    state.apply_layout(&window, hwnd, &chrome);
                 }
                 UserEvent::ToggleStartup => {
                     let enabled = toggle_startup(STARTUP_REG_NAME, None);
@@ -1642,7 +1582,6 @@ fn main() {
                             std::thread::spawn(trim_all_processes_memory);
                         }
                         state.apply_layout(&window, hwnd, &chrome);
-                        state.update_window_and_tray_title(&window, hwnd);
                     }
 
                     if window_visible && !window.is_minimized() {
@@ -1653,29 +1592,10 @@ fn main() {
                         std::thread::spawn(trim_all_processes_memory);
                     }
                 }
-                UserEvent::TitleChanged(app, gen, unread) => {
-                    let tab = &mut state.tabs[app.index()];
-                    if tab.webview.is_none() || tab.generation != gen {
-                        return;
+                UserEvent::UnreadChanged(app, gen, unread) => {
+                    if state.tabs[app.index()].set_unread(gen, unread) {
+                        state.sync_chrome(&window, &chrome);
                     }
-                    let prev = tab.unread;
-                    tab.unread = unread;
-
-                    let is_hidden_or_other_tab = !IS_WINDOW_VISIBLE.load(Ordering::Relaxed)
-                        || window.is_minimized()
-                        || state.active != Some(app);
-                    if app.notify_balloon() && unread > prev && is_hidden_or_other_tab {
-                        unsafe {
-                            show_tray_balloon(
-                                hwnd,
-                                TRAY_UID,
-                                &format!("Social Lite - Tin nhắn mới ({})", app.name()),
-                                &format!("Bạn có {} tin nhắn chưa đọc trên {}.", unread, app.name()),
-                            );
-                        }
-                    }
-                    state.update_window_and_tray_title(&window, hwnd);
-                    state.sync_chrome(&window, &chrome);
                 }
                 UserEvent::AudioStateChanged(app, gen, is_playing) => {
                     let tab = &mut state.tabs[app.index()];
@@ -1737,8 +1657,49 @@ fn main() {
 }
 
 #[cfg(test)]
+fn sample_update() -> ReleaseInfo {
+    updater::parse_release_json(r#"{
+        "tag_name": "v2.1.0",
+        "body": "- Cập nhật ngay trong ứng dụng.\n- Hiện số chưa đọc trên biểu tượng từng ứng dụng.",
+        "assets": [{
+            "name": "social-lite.exe",
+            "browser_download_url": "https://github.com/MinhPhatVilla/Social_lite/releases/download/v2.1.0/social-lite.exe",
+            "size": 1000000,
+            "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }]
+    }"#, UPDATE_CONFIG.asset_name).unwrap().unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dismiss_is_per_version_and_manual_check_can_reopen() {
+        let mut state = HubState::new();
+        let info = sample_update();
+        state.finish_check(Err("offline".into()));
+        assert_eq!(state.panel, Panel::Hidden);
+        state.finish_check(Ok(Some(info.clone())));
+        assert_eq!(state.panel, Panel::Offer(info.clone()));
+        state.dismiss_update();
+        state.finish_check(Ok(Some(info.clone())));
+        assert_eq!(state.panel, Panel::Hidden);
+        state.panel = Panel::Checking;
+        state.finish_check(Ok(Some(info.clone())));
+        assert_eq!(state.panel, Panel::Offer(info.clone()));
+        state.dismiss_update();
+        let mut newer = info;
+        newer.tag = "v2.1.1".into();
+        state.finish_check(Ok(Some(newer.clone())));
+        assert_eq!(state.panel, Panel::Offer(newer));
+        state.panel = Panel::Checking;
+        state.finish_check(Err("offline".into()));
+        assert_eq!(state.panel, Panel::Failed("offline".into()));
+        state.panel = Panel::Checking;
+        state.finish_check(Ok(None));
+        assert_eq!(state.panel, Panel::Current);
+    }
 
     #[test]
     fn spotify_and_youtube_background_preferences_are_independent() {
@@ -1759,6 +1720,18 @@ mod tests {
         assert_eq!(state.tabs.len(), 10);
         assert!(state.tabs.iter().all(|tab| tab.webview.is_none()));
         assert!(state.tabs.iter().all(|tab| !tab.threads_read_only));
+    }
+
+    #[test]
+    fn closed_tabs_cannot_receive_queued_notifications() {
+        let mut tab = TabState::new();
+        assert!(!tab.set_unread(0, 1));
+        tab.unread = 3;
+        tab.drop_webview(AppId::Zalo, false);
+        assert_eq!(tab.unread, 0);
+        assert!(!tab.set_unread(0, 4));
+        assert_eq!(tab.displayed_unread(), 0);
+        assert!(shared_browser_args().contains("--disable-notifications"));
     }
 
     #[test]

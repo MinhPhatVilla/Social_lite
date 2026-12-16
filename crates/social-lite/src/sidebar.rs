@@ -50,6 +50,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::apps::AppId;
 use crate::UserEvent;
 
+pub mod update_bar;
+
 pub const SIDEBAR_LOGICAL_WIDTH: f64 = 58.0;
 
 // ============================================================================
@@ -537,6 +539,7 @@ impl Drop for GdiPlusGuard {
 }
 
 pub struct NativeChrome {
+    pub updates: update_bar::UpdateBar,
     pub sidebar_hwnd: HWND,
     pub welcome_hwnd: HWND,
     _gdip: GdiPlusGuard,
@@ -775,9 +778,9 @@ fn tooltip_for_action(
     match action {
         SidebarAction::AppLauncher => {
             if drawer_open {
-                "Social Lite • Bấm để thu gọn danh sách app".to_string()
+                "Bấm để thu gọn • Chuột phải để kiểm tra cập nhật".to_string()
             } else {
-                "Social Lite • Bấm để mở danh sách ứng dụng".to_string()
+                "Bấm để mở danh sách • Chuột phải để kiểm tra cập nhật".to_string()
             }
         }
         SidebarAction::App(app) => {
@@ -944,6 +947,7 @@ impl NativeChrome {
             }
 
             Self {
+                updates: update_bar::UpdateBar::create(parent),
                 sidebar_hwnd,
                 welcome_hwnd,
                 _gdip: gdip,
@@ -1032,6 +1036,7 @@ impl NativeChrome {
         total_h: i32,
         fullscreen: bool,
         show_welcome: bool,
+        top: i32,
     ) {
         unsafe {
             if !self.sidebar_hwnd.is_null() {
@@ -1049,7 +1054,7 @@ impl NativeChrome {
                     ShowWindow(self.welcome_hwnd, SW_HIDE);
                 } else {
                     let content_w = (total_w - sidebar_w).max(1);
-                    MoveWindow(self.welcome_hwnd, sidebar_w, 0, content_w, total_h, 1);
+                    MoveWindow(self.welcome_hwnd, sidebar_w, top, content_w, (total_h-top).max(1), 1);
                     ShowWindow(self.welcome_hwnd, SW_SHOW);
                     InvalidateRect(self.welcome_hwnd, null(), 0);
                 }
@@ -1303,6 +1308,9 @@ unsafe extern "system" fn sidebar_wndproc(
             if let Some(item) = items.into_iter().find(|it| it.rect.contains(px, py)) {
                 if let Some(p) = UI_PROXY.get() {
                     match item.action {
+                        SidebarAction::AppLauncher => {
+                            let _ = p.send_event(UserEvent::CheckForUpdates);
+                        }
                         SidebarAction::App(app) => {
                             let _ = p.send_event(UserEvent::UnloadTab(app));
                         }
@@ -2001,6 +2009,21 @@ unsafe fn draw_util_icon(
     GdipDeletePen(pen);
 }
 
+fn badge_rect(icon: HitRect, top: f32, scale: f32, count: u32) -> HitRect {
+    let px = |n: f32| (n * scale).round() as i32;
+    let width = px(match count {
+        0..=9 => 16.0,
+        10..=99 => 21.0,
+        _ => 26.0,
+    });
+    HitRect {
+        x: icon.x + icon.w + px(3.0) - width,
+        y: top.round() as i32 - px(2.0),
+        w: width,
+        h: px(16.0),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn paint_sidebar(
     hdc: HDC,
@@ -2016,6 +2039,8 @@ unsafe fn paint_sidebar(
     let s = state.scale.clamp(0.75, 3.0);
     let items = compute_sidebar_items(w, h, s, drawer_open);
     let panel_sample = sample_unfold_panel(elapsed_ms, reduced_motion);
+
+    let mut badges = [None; AppId::COUNT];
 
     // Phase 1: GDI+ anti-aliased vector & exact logo layer
     let mut gfx: *mut GpGraphics = null_mut();
@@ -2216,18 +2241,21 @@ unsafe fn paint_sidebar(
                         fill_circle(gfx, dx, dy, dot_r, argb(da, dr, dg, db));
                     }
 
-                    // Unread red pill background (text drawn in Phase 2)
-                    if state.unread[idx] > 0 {
-                        let ba = (255.0 * sample.opacity).round() as u8;
-                        let bh = 14.5 * s;
-                        let bw = if state.unread[idx] > 9 {
-                            20.5 * s
-                        } else {
-                            14.5 * s
-                        };
-                        let bx = rx + rw - bw + 3.0 * s;
-                        let by = top_anchor_y - 2.0 * s;
-                        fill_round_rect(gfx, bx, by, bw, bh, bh * 0.5, argb(ba, 239, 68, 68));
+                    let count = state.unread[idx];
+                    if loaded && !sleeping && count > 0 && sample.opacity >= 0.35 {
+                        // Use the same bounds in both drawing passes, also during hover.
+                        let badge = badge_rect(item.rect, top_anchor_y, s, count);
+                        badges[idx] = Some(badge);
+                        let alpha = (255.0 * sample.opacity).round() as u8;
+                        let x = badge.x as f32;
+                        let y = badge.y as f32;
+                        let w = badge.w as f32;
+                        let h = badge.h as f32;
+                        fill_round_rect(
+                            gfx, x - s, y - s, w + 2.0 * s, h + 2.0 * s,
+                            h * 0.5 + s, argb(alpha, 17, 22, 34),
+                        );
+                        fill_round_rect(gfx, x, y, w, h, h * 0.5, argb(alpha, 215, 28, 59));
                     }
                 }
                 SidebarAction::TrimRam => {
@@ -2268,7 +2296,7 @@ unsafe fn paint_sidebar(
     }
 
     // Phase 2: Crisp ClearType GDI text (badges + borderless RAM readout)
-    let badge_font = create_ui_font((10.0 * s).round() as i32, FW_BOLD);
+    let badge_font = create_ui_font((11.0 * s).round() as i32, FW_BOLD);
     let ram_font = create_ui_font((10.5 * s).round() as i32, FW_BOLD);
 
     for item in &items {
@@ -2276,28 +2304,11 @@ unsafe fn paint_sidebar(
             SidebarAction::App(app) => {
                 let idx = app.index();
                 let count = state.unread[idx];
-                if count > 0 {
-                    let sample = sample_unfold_item(elapsed_ms, idx, reduced_motion);
-                    if sample.opacity < 0.35 {
-                        continue;
-                    }
+                if let Some(badge_rc) = badges[idx] {
                     let label = if count > 99 {
                         "99+".to_string()
                     } else {
                         count.to_string()
-                    };
-                    let bh = (14.5 * s).round() as i32;
-                    let bw = if count > 9 {
-                        (20.5 * s).round() as i32
-                    } else {
-                        (14.5 * s).round() as i32
-                    };
-                    let badge_rc = HitRect {
-                        x: item.rect.x + item.rect.w - bw + (3.0 * s).round() as i32,
-                        y: item.rect.y + (sample.offset_y * s).round() as i32
-                            - (2.0 * s).round() as i32,
-                        w: bw,
-                        h: bh,
                     };
                     draw_gdi_text(
                         hdc,
@@ -2544,6 +2555,66 @@ unsafe fn paint_welcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidebar_paints_badges_only_on_awake_loaded_tabs() {
+        use windows_sys::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+        let _guard = GdiPlusGuard::init();
+        let mut state = NativeUiSnapshot::default();
+        state.loaded[..7].fill(true);
+        state.sleeping[6] = true;
+        state.unread = [1, 2, 3, 27, 100, 0, 3, 9, 0, 0];
+        unsafe {
+            BRAND_BITMAPS.get_or_init(|| BrandBitmaps::init());
+            let screen = GetDC(null_mut());
+            let dc = CreateCompatibleDC(screen);
+            let bmp = CreateCompatibleBitmap(screen, 58, 820);
+            ReleaseDC(null_mut(), screen);
+            let old = SelectObject(dc, bmp);
+            paint_sidebar(dc, 58, 820, &state, None, true, 2000.0, 0.0, true);
+            let mut results = Vec::new();
+            for item in sidebar_items_at(58, 820, 1.0, true, 0) {
+                if let SidebarAction::App(app) = item.action {
+                    let rect = badge_rect(item.rect, item.rect.y as f32, 1.0, state.unread[app.index()]);
+                    let mut red = 0;
+                    let mut white = 0;
+                    for y in rect.y..rect.y + rect.h {
+                        for x in rect.x..rect.x + rect.w {
+                            let color = GetPixel(dc, x, y);
+                            if color == gdi_rgb(215, 28, 59) { red += 1; }
+                            if color & 0xe0e0e0 == 0xe0e0e0 { white += 1; }
+                        }
+                    }
+                    results.push((app, red, white));
+                }
+            }
+            SelectObject(dc, old);
+            DeleteObject(bmp);
+            DeleteDC(dc);
+            assert_eq!(results.len(), AppId::COUNT);
+            for (app, red, white) in results {
+                assert_eq!(red > 50 && white > 0, app.index() < 5, "{app:?}: red={red}, white={white}");
+            }
+        }
+    }
+
+    #[test]
+    fn badges_fit_sidebar_at_different_display_scales() {
+        for s in [0.75, 1.0, 1.25, 1.5, 2.0, 3.0] {
+            let w = (SIDEBAR_LOGICAL_WIDTH as f32 * s).round() as i32;
+            for item in sidebar_items_at(w, (820.0 * s) as i32, s, true, 0) {
+                if !matches!(item.action, SidebarAction::App(_)) {
+                    continue;
+                }
+                for count in [1, 2, 3, 10, 99, 100, u32::MAX] {
+                    let b = badge_rect(item.rect, item.rect.y as f32, s, count);
+                    assert!(b.x >= 0 && b.x + b.w <= w);
+                    assert!(b.y + b.h <= item.rect.y + item.rect.h / 2);
+                    assert!(b.w >= b.h);
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_sidebar_layout_non_overlapping_across_dpi_scales() {
