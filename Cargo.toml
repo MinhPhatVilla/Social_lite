@@ -1,0 +1,23 @@
+[workspace]
+exclude = ["vendor/wry"]
+resolver = "2"
+members = [
+    "crates/lite-core",
+    "crates/social-lite",
+]
+default-members = [
+    "crates/social-lite",
+]
+
+[workspace.package]
+version = "2.0.1"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/MinhPhatVilla/Social_lite"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

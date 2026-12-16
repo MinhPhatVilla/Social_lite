@@ -1,0 +1,16 @@
+/target/
+/dist/
+*.log
+*.exe
+*.dll
+*.zip
+*.bak
+*.pdb
+*.ini
+.env
+.env.*
+/UserData/
+/EBWebView/
+.vscode/
+.idea/
+!/downloads/Social-Lite-2.0.1-Windows-x64.zip
