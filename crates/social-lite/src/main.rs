@@ -27,6 +27,7 @@ use lite_core::{
 };
 use sidebar::update_bar::Panel;
 use sidebar::{NativeChrome, NativeUiSnapshot, SIDEBAR_LOGICAL_WIDTH};
+use sheets::ZaloTarget;
 use tao::dpi::LogicalSize;
 use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
@@ -66,6 +67,10 @@ pub enum UserEvent {
     ToggleBackgroundAudio(AppId),
     OpenInBrowser,
     SheetsNavigate(u64, String),
+    SheetsOpenZalo(u64, ZaloTarget),
+    ZaloReady(u64, bool),
+    ZaloGroupUnavailable(u64),
+    ResetSheetsZoom,
     SheetsLoaded(u64, u8),
     ThreadsReading(u64, bool),
     SleepInactiveTabs,
@@ -82,6 +87,7 @@ pub enum UserEvent {
     MaintenanceTick,
     UnreadChanged(AppId, u64, u32),
     AudioStateChanged(AppId, u64, bool),
+    SpotifyMuted(u64, bool),
     FullscreenChanged(AppId, u64, bool),
     TabSuspended(AppId, u64, bool),
 }
@@ -156,11 +162,11 @@ fn shared_browser_args() -> String {
         "--renderer-process-limit=3",
         "--disk-cache-size=62914560",
         "--media-cache-size=41943040",
-        "--disable-background-networking",
+        // Wry skips its autoplay flag when additional browser arguments are supplied.
+        "--autoplay-policy=no-user-gesture-required",
         // Silence sites even if a previous build granted notification permission.
         "--disable-notifications",
         "--disable-crash-reporter",
-        "--disable-component-update",
         "--disable-domain-reliability",
         "--disable-sync",
         "--no-pings",
@@ -205,12 +211,26 @@ fn compute_layout_metrics(window: &Window, hwnd: HWND, fullscreen: bool) -> (i32
     (sidebar_w, w, h, content_rect)
 }
 
+#[derive(Default)]
+struct ZaloGroup {
+    ready: bool,
+    pending: Option<String>,
+}
+
+impl ZaloGroup {
+    fn take_ready(&mut self) -> Option<String> {
+        if self.ready { self.pending.take() } else { None }
+    }
+}
+
 struct TabState {
     webview: Option<WebView>,
     generation: u64,
     last_url: Option<String>,
     unread: u32,
     playing_audio: bool,
+    player_muted: bool,
+    group: ZaloGroup,
     suspended: bool,
     threads_read_only: bool,
     last_inactive_at: Option<Instant>,
@@ -224,9 +244,24 @@ impl TabState {
             last_url: None,
             unread: 0,
             playing_audio: false,
+            player_muted: false,
+            group: ZaloGroup::default(),
             suspended: false,
             threads_read_only: false,
             last_inactive_at: None,
+        }
+    }
+
+    fn open_pending_group(&mut self, hwnd: HWND) {
+        let Some(wv) = &self.webview else { return; };
+        let Some(code) = self.group.take_ready() else { return; };
+        // Only a validated invite code is interpolated. Never navigate to the
+        // public invitation page or send the code to an identity provider.
+        let script = format!(
+            "if (location.origin === 'https://chat.zalo.me') window.__slOpenZaloGroup?.('{code}');"
+        );
+        if wv.evaluate_script(&script).is_err() {
+            show_group_error(hwnd);
         }
     }
 
@@ -264,10 +299,19 @@ impl TabState {
         self.webview = None;
         self.generation = self.generation.wrapping_add(1);
         self.playing_audio = false;
+        self.player_muted = false;
+        self.group = ZaloGroup::default();
         self.suspended = false;
         self.threads_read_only = false;
         self.unread = 0;
         self.last_inactive_at = None;
+    }
+}
+
+fn show_group_error(hwnd: HWND) {
+    unsafe {
+        show_tray_balloon(hwnd, TRAY_UID, "Zalo Web",
+            "Không thể mở nhóm trong Zalo Web. Hãy tải lại tab Zalo rồi nhấn lại liên kết.");
     }
 }
 
@@ -324,10 +368,10 @@ impl HubState {
     }
 
     fn sync_chrome(&self, window: &Window, chrome: &NativeChrome) {
-        let active_muted = self
-            .active
-            .and_then(|a| self.tabs[a.index()].webview.as_ref())
-            .is_some_and(webview_com::is_muted);
+        let active_muted = self.active.is_some_and(|a| {
+            let tab = &self.tabs[a.index()];
+            tab.player_muted || tab.webview.as_ref().is_some_and(webview_com::is_muted)
+        });
 
         let snapshot = NativeUiSnapshot {
             active: self.active,
@@ -388,7 +432,7 @@ fn spawn_app_webview(
         .with_url(url)
         .with_bounds(content_rect)
         .with_visible(visible)
-        .with_autoplay(true)
+        .with_hotkeys_zoom(app == AppId::Sheets)
         .with_clipboard(app.uses_trusted_permissions())
         .with_additional_browser_args(browser_args);
 
@@ -403,7 +447,12 @@ fn spawn_app_webview(
             .with_initialization_script("if (window.__slSetAdBlock) window.__slSetAdBlock(false);");
     }
 
-    if matches!(
+    if app == AppId::Zalo {
+        // Group invitation pages sometimes try to start the separate desktop client.
+        builder = builder.with_navigation_handler(|url| {
+            !url.split_once(':').is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("zalo"))
+        });
+    } else if matches!(
         app,
         AppId::ChatGpt
             | AppId::Threads
@@ -412,12 +461,21 @@ fn spawn_app_webview(
             | AppId::Gmail
             | AppId::Sheets
     ) {
-        builder = builder.with_navigation_handler(move |url| route_link(app, &url));
+        let link_proxy = proxy.clone();
+        builder = builder.with_navigation_handler(move |url| {
+            route_link(app, &url, generation, &link_proxy)
+        });
     }
     let nav_proxy = proxy.clone();
     builder = builder.with_on_page_load_handler(move |event, _| {
         if matches!(event, wry::PageLoadEvent::Started) {
             let _ = nav_proxy.send_event(UserEvent::UnreadChanged(app, generation, 0));
+            if app == AppId::Zalo {
+                let _ = nav_proxy.send_event(UserEvent::ZaloReady(generation, false));
+            }
+            if app == AppId::Spotify {
+                let _ = nav_proxy.send_event(UserEvent::SpotifyMuted(generation, false));
+            }
             if app == AppId::Threads {
                 let _ = nav_proxy.send_event(UserEvent::ThreadsReading(generation, false));
             }
@@ -425,6 +483,23 @@ fn spawn_app_webview(
     });
     let wv = builder
         .with_ipc_handler(move |req| match req.body().as_str() {
+            "zalo:ready" | "zalo:group-unavailable" if app == AppId::Zalo
+                && req.uri().scheme_str() == Some("https")
+                && req.uri().authority().map(|a| a.as_str()) == Some("chat.zalo.me") => {
+                let event = if req.body() == "zalo:ready" {
+                    UserEvent::ZaloReady(generation, true)
+                } else {
+                    UserEvent::ZaloGroupUnavailable(generation)
+                };
+                let _ = ipc_proxy.send_event(event);
+            }
+            "spotify:muted" | "spotify:audible" if app == AppId::Spotify
+                && req.uri().scheme_str() == Some("https")
+                && req.uri().authority().map(|a| a.as_str()) == Some("open.spotify.com") => {
+                let _ = ipc_proxy.send_event(UserEvent::SpotifyMuted(
+                    generation, req.body() == "spotify:muted",
+                ));
+            }
             "threads:reading" | "threads:editing" if app == AppId::Threads => {
                 let _ = ipc_proxy.send_event(UserEvent::ThreadsReading(
                     generation,
@@ -450,13 +525,15 @@ fn spawn_app_webview(
         })
         .with_new_window_req_handler(move |url| {
             if app == AppId::Sheets {
-                if let Some(target) = sheets::popup_target(&url) {
+                if let Some(target) = sheets::popup_target(&url)
+                    .or_else(|| sheets::document_target(&url))
+                {
                     // Cancel the popup synchronously. Navigate on the UI loop after
                     // WebView2 returns from NewWindowRequested to avoid reentrancy.
                     return popup_proxy.send_event(UserEvent::SheetsNavigate(generation, target)).is_err();
                 }
             }
-            route_link(app, &url)
+            route_link(app, &url, generation, &popup_proxy)
         })
         .build_as_child(window)?;
 
@@ -467,7 +544,14 @@ fn spawn_app_webview(
     Ok(wv)
 }
 
-fn route_link(app: AppId, url: &str) -> bool {
+fn route_link(app: AppId, url: &str, generation: u64, proxy: &EventLoopProxy<UserEvent>) -> bool {
+    if app == AppId::Sheets {
+        if let Some(target) = sheets::zalo_target(url) {
+            // Cancel both same-window navigation and popups before leaving the sheet.
+            let _ = proxy.send_event(UserEvent::SheetsOpenZalo(generation, target));
+            return false;
+        }
+    }
     if app.is_allowed_in_app_url(url) {
         return true;
     }
@@ -711,6 +795,7 @@ unsafe extern "system" fn subclass_wndproc(
     if msg == WM_KEYDOWN {
         let vk = wparam as u32;
         if ctrl_only() {
+            if sidebar::reset_sheets_zoom(vk) { return 0; }
             let app = AppId::from_vk(vk);
             if let Some(target) = app {
                 request_tab_switch(target);
@@ -932,6 +1017,7 @@ fn main() {
     let mut web_context: Option<WebContext> = None;
     let browser_args = shared_browser_args();
     let mut state = HubState::new();
+    let mut pending_zalo = None;
 
     let (_, total_mb) = get_total_ram_mb();
     state.last_ram_mb = total_mb;
@@ -1044,6 +1130,33 @@ fn main() {
                 UserEvent::ShowWindow => {
                     show_window_gracefully(&window, hwnd, &mut state, &chrome);
                 }
+                UserEvent::ResetSheetsZoom => {
+                    if state.active == Some(AppId::Sheets) {
+                        if let Some(wv) = &state.tabs[AppId::Sheets.index()].webview {
+                            let _ = wv.zoom(1.0);
+                            let _ = wv.focus();
+                        }
+                    }
+                }
+                UserEvent::ZaloReady(gen, ready) => {
+                    let tab = &mut state.tabs[AppId::Zalo.index()];
+                    if tab.generation == gen && tab.webview.is_some() {
+                        tab.group.ready = ready;
+                        tab.open_pending_group(hwnd);
+                    }
+                }
+                UserEvent::ZaloGroupUnavailable(gen) => {
+                    if state.tabs[AppId::Zalo.index()].generation == gen {
+                        show_group_error(hwnd);
+                    }
+                }
+                UserEvent::SheetsOpenZalo(gen, url) => {
+                    let sheets = &state.tabs[AppId::Sheets.index()];
+                    if sheets.generation == gen && sheets.webview.is_some() {
+                        pending_zalo = Some(url);
+                        request_tab_switch(AppId::Zalo);
+                    }
+                }
                 UserEvent::SwitchTab(target) => {
                     if IS_SPAWNING_WEBVIEW.load(Ordering::SeqCst) {
                         PENDING_TAB_SWITCH.store(target.index() as u8, Ordering::SeqCst);
@@ -1070,13 +1183,23 @@ fn main() {
                     }
 
                     let idx = target.index();
+                    let mut destination = match pending_zalo.take().filter(|_| target == AppId::Zalo) {
+                        Some(ZaloTarget::Group(code)) => {
+                            state.tabs[idx].group.pending = Some(code);
+                            None
+                        }
+                        Some(ZaloTarget::Web(url)) => {
+                            state.tabs[idx].group.pending = None;
+                            Some(url)
+                        }
+                        None => None,
+                    };
                     let mut spawned_ok = state.tabs[idx].webview.is_some();
                     if !spawned_ok {
                         let next_gen = state.tabs[idx].generation.wrapping_add(1);
                         state.tabs[idx].generation = next_gen;
-                        let target_url = state.tabs[idx]
-                            .last_url
-                            .clone()
+                        let target_url = destination.take()
+                            .or_else(|| state.tabs[idx].last_url.clone())
                             .or_else(|| {
                                 if target != AppId::Sheets { return None; }
                                 let exe = env::current_exe().ok();
@@ -1108,6 +1231,7 @@ fn main() {
                                 spawned_ok = true;
                             }
                             Err(err) => {
+                                state.tabs[idx].group.pending = None;
                                 show_webview2_missing_dialog(APP_NAME, &err);
                             }
                         }
@@ -1121,6 +1245,12 @@ fn main() {
                             webview_com::resume(wv);
                             state.tabs[idx].suspended = false;
                             let _ = wv.set_memory_usage_level(MemoryUsageLevel::Normal);
+                            if let Some(url) = destination {
+                                if wv.load_url(&url).is_err() { show_group_error(hwnd); }
+                            }
+                        }
+                        if target == AppId::Zalo {
+                            state.tabs[idx].open_pending_group(hwnd);
                         }
                     }
 
@@ -1138,7 +1268,7 @@ fn main() {
                     let pending = PENDING_TAB_SWITCH.swap(u8::MAX, Ordering::SeqCst);
                     if pending != u8::MAX {
                         if let Some(next_app) = AppId::ALL.get(pending as usize).copied() {
-                            if state.active != Some(next_app) {
+                            if state.active != Some(next_app) || pending_zalo.is_some() {
                                 let _ = proxy.send_event(UserEvent::SwitchTab(next_app));
                             }
                         }
@@ -1256,8 +1386,12 @@ fn main() {
                 UserEvent::ToggleActiveMute => {
                     if let Some(active_app) = state.active {
                         if let Some(ref wv) = state.tabs[active_app.index()].webview {
-                            let currently_muted = webview_com::is_muted(wv);
+                            let player_muted = state.tabs[active_app.index()].player_muted;
+                            let currently_muted = player_muted || webview_com::is_muted(wv);
                             webview_com::set_muted(wv, !currently_muted);
+                            if active_app == AppId::Spotify && player_muted {
+                                let _ = wv.evaluate_script("window.__slSpotifyUnmute?.()");
+                            }
                             state.sync_chrome(&window, &chrome);
                         }
                     }
@@ -1597,6 +1731,13 @@ fn main() {
                         state.sync_chrome(&window, &chrome);
                     }
                 }
+                UserEvent::SpotifyMuted(gen, muted) => {
+                    let tab = &mut state.tabs[AppId::Spotify.index()];
+                    if tab.generation == gen && tab.webview.is_some() && tab.player_muted != muted {
+                        tab.player_muted = muted;
+                        state.sync_chrome(&window, &chrome);
+                    }
+                }
                 UserEvent::AudioStateChanged(app, gen, is_playing) => {
                     let tab = &mut state.tabs[app.index()];
                     if tab.webview.is_none() || tab.generation != gen {
@@ -1673,6 +1814,30 @@ fn sample_update() -> ReleaseInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_waits_for_login_and_is_consumed_once() {
+        let mut tab = TabState::new();
+        tab.group.pending = Some("First".into());
+        assert_eq!(tab.group.take_ready(), None);
+        tab.group.pending = Some("Second".into());
+        tab.group.ready = true;
+        assert_eq!(tab.group.take_ready().as_deref(), Some("Second"));
+        assert_eq!(tab.group.take_ready(), None);
+        tab.group.pending = Some("Third".into());
+        tab.drop_webview(AppId::Zalo, false);
+        assert!(!tab.group.ready);
+        assert_eq!(tab.group.pending, None);
+    }
+
+    #[test]
+    fn custom_browser_args_allow_media_playback() {
+        let args = shared_browser_args();
+        let flags: Vec<_> = args.split_whitespace().collect();
+        assert!(flags.contains(&"--autoplay-policy=no-user-gesture-required"));
+        assert!(!flags.contains(&"--disable-component-update"));
+        assert!(!flags.contains(&"--mute-audio"));
+    }
 
     #[test]
     fn dismiss_is_per_version_and_manual_check_can_reopen() {

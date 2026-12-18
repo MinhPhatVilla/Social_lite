@@ -8,7 +8,7 @@ Dùng Zalo, YouTube, Messenger, Facebook, TikTok, Google Sheets, Spotify, ChatGP
 
 Mở tệp đã tải để chạy ứng dụng. Nếu máy thiếu WebView2 Runtime, hãy cài [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
 
-**[Tải bản ZIP 2.0.3 dự phòng](https://github.com/MinhPhatVilla/Social_lite/raw/refs/heads/main/downloads/Social-Lite-2.0.3-Windows-x64.zip)** · [Mã kiểm tra SHA-256](downloads/SHA256SUMS.txt)
+**[Tải bản ZIP 2.0.5 dự phòng](https://github.com/MinhPhatVilla/Social_lite/raw/refs/heads/main/downloads/Social-Lite-2.0.5-Windows-x64.zip)** · [Mã kiểm tra SHA-256](downloads/SHA256SUMS.txt)
 
 Nếu dùng bản ZIP, hãy giải nén toàn bộ thư mục và giữ `WebView2Loader.dll` cạnh `social-lite.exe`. Nếu đang dùng phiên bản cũ, hãy lưu công việc và chọn **Thoát hoàn toàn** từ biểu tượng Social Lite ở khay hệ thống trước khi mở bản mới.
 
@@ -18,6 +18,9 @@ Nếu dùng bản ZIP, hãy giải nén toàn bộ thư mục và giữ `WebView
 - Số đỏ trên biểu tượng bên trái cho biết số chưa đọc do dịch vụ cung cấp. Từ 100 trở lên, biểu tượng hiện **99+**. Social Lite không bật thông báo nổi cho tin mới.
 - Chỉ các tab đang chạy mới hiện số. Nhấp chuột phải vào biểu tượng để đóng tab. Tab đang ngủ sẽ cập nhật lại khi bạn mở nó.
 - **Ctrl + 6** để mở Google Sheets. Nhấn ảnh đại diện ở trang danh sách rồi chọn tài khoản khác để chuyển ngay trong tab hiện tại.
+- Trong Google Sheets, giữ **Ctrl** và lăn chuột hoặc nhấn **Ctrl + dấu cộng** và **Ctrl + dấu trừ** để thu phóng. Nhấn **Ctrl + 0** để về 100%.
+- Nhấn liên kết nhóm `zalo.me/g/…` trong Sheets để mở cuộc trò chuyện trong tab Zalo. Nếu chưa đăng nhập, hãy đăng nhập Zalo Web ngay trong tab này. Nếu chưa là thành viên, bạn có thể xem lời mời và tự chọn tham gia.
+- **Ctrl + 7** để mở Spotify. Nhấn nút loa trên thanh bên để bật lại tiếng nếu tab hoặc trình phát Spotify đang tắt tiếng.
 - Social Lite nhớ số thứ tự tài khoản Sheets trên máy. Sau khi đăng xuất hoặc thay đổi thứ tự đăng nhập Google, bạn có thể cần chọn lại.
 - **F5** để tải lại tab. Hãy kiểm tra các thay đổi chưa đồng bộ trước khi tải lại.
 

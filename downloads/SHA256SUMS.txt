@@ -1,2 +1,3 @@
 146342aab079a71b48d42b29321af6c67a186c9faf6eb75a476af974ade6e79f  Social-Lite-2.0.1-Windows-x64.zip
 b59d9db2dfd755b1209ecd38df77e6a51173b03aad930d3aaf23aa1d1b7046a5  Social-Lite-2.0.3-Windows-x64.zip
+01a3682a07f5a88175e7577e6c027a474b54294c73e16c1daeeee336a6ab2f8a  Social-Lite-2.0.5-Windows-x64.zip

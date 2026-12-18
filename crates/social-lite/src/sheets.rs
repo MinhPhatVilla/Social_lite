@@ -1,4 +1,4 @@
-//! Account routing for the Sheets tab. Never persist document links, parameters or login URLs.
+//! Link and account routing for Sheets. Never persist document links, parameters or login URLs.
 use std::{fs, path::Path};
 use url::Url;
 
@@ -34,6 +34,80 @@ fn account_path(path: &str) -> Option<u8> {
 
 fn home(slot: u8) -> String {
     format!("https://docs.google.com/spreadsheets/u/{slot}/")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ZaloTarget {
+    Group(String),
+    Web(String),
+}
+
+/// Sheets may wrap a hyperlink in a Google /url redirect. Decode only known
+/// redirectors, then validate the final destination independently.
+pub fn zalo_target(raw: &str) -> Option<ZaloTarget> {
+    let mut url = Url::parse(raw).ok()?;
+    for _ in 0..2 {
+        if !matches!(
+            url.host_str()?,
+            "www.google.com" | "google.com" | "www.google.com.vn" | "docs.google.com"
+        ) || url.path() != "/url"
+        {
+            break;
+        }
+        https(url.as_str())?;
+        let (_, value) = url
+            .query_pairs()
+            .find(|(k, v)| matches!(k.as_ref(), "q" | "url") && !v.is_empty())?;
+        url = Url::parse(&value).ok()?;
+    }
+    if url.scheme() == "zalo" {
+        let rest = url.as_str().strip_prefix("zalo://")?;
+        let base = if rest.starts_with("g/") {
+            "https://zalo.me/"
+        } else {
+            "https://"
+        };
+        url = Url::parse(&format!("{base}{rest}")).ok()?;
+        if !url.path().starts_with("/g/") {
+            return None;
+        }
+    } else if url.scheme() == "http" {
+        if url.port().is_some() {
+            return None;
+        }
+        url.set_scheme("https").ok()?;
+    }
+    let url = https(url.as_str())?;
+    match url.host_str()? {
+        "chat.zalo.me" if !url.path().starts_with("/g/") => Some(ZaloTarget::Web(url.into())),
+        "zalo.me" | "www.zalo.me" | "chat.zalo.me" | "zaloapp.com" => {
+            let code = url.path().strip_prefix("/g/")?.trim_end_matches('/');
+            if code.is_empty()
+                || !code
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            {
+                return None;
+            }
+            // Pass only the case-sensitive code to the signed-in chat UI.
+            Some(ZaloTarget::Group(code.to_owned()))
+        }
+        _ => None,
+    }
+}
+
+/// A separate WebView2 popup would not inherit our link handlers.
+pub fn document_target(raw: &str) -> Option<String> {
+    let url = https(raw)?;
+    let path = sheets_path(&url)?;
+    let path = if let Some(rest) = path.strip_prefix("u/") {
+        let (account, rest) = rest.split_once('/')?;
+        number(account)?;
+        rest
+    } else {
+        path
+    };
+    (!path.strip_prefix("d/")?.split('/').next()?.is_empty()).then(|| url.into())
 }
 
 /// Google can send /u/0/?authuser=1 before redirecting to /u/1/.
@@ -108,6 +182,63 @@ pub fn remember(data: &Path, slot: u8) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn group_invites_and_web_chat_stay_in_zalo() {
+        let invite = "https://zalo.me/g/AbC123?src=sheet#join";
+        for link in [
+            invite,
+            "https://www.zalo.me/g/AbC123/",
+            "https://chat.zalo.me/g/AbC123",
+            "zalo://zalo.me/g/AbC123",
+            "zalo://g/AbC123",
+            "http://zalo.me/g/AbC123?src=sheet#join",
+            "https://www.google.com/url?sa=t&q=https%3A%2F%2Fzalo.me%2Fg%2FAbC123%3Fsrc%3Dsheet%23join",
+            "https://docs.google.com/url?url=https%3A%2F%2Fzalo.me%2Fg%2FAbC123%3Fsrc%3Dsheet%23join",
+        ] {
+            assert_eq!(zalo_target(link), Some(ZaloTarget::Group("AbC123".into())), "{link}");
+        }
+        let chat = "https://chat.zalo.me/?group=123#abc";
+        assert_eq!(zalo_target(chat), Some(ZaloTarget::Web(chat.into())));
+    }
+    #[test]
+    fn unrelated_links_do_not_switch_tabs() {
+        for link in [
+            "https://zalo.me/g/",
+            "https://zalo.me/profile",
+            "https://zalo.me/g/a/b",
+            "https://zalo.me/g/ab%27cd",
+            "https://zalo.me/g/abc');alert(1)",
+            "zalo://other.test/g/abc",
+            "https://zalo.me.evil.test/g/foo",
+            "https://zalo.me@evil.test/g/foo",
+            "https://user@zalo.me/g/foo",
+            "https://zalo.me:8080/g/foo",
+            "https://evil.test/url?q=https://zalo.me/g/foo",
+            "https://www.google.com/url?q=https://evil.test/g/foo",
+            "https://docs.google.com/spreadsheets/d/id/edit?q=https://zalo.me/g/foo",
+            "javascript:alert(1)",
+            "zalo://chat",
+        ] {
+            assert_eq!(zalo_target(link), None, "{link}");
+        }
+    }
+    #[test]
+    fn spreadsheet_popups_keep_link_handlers() {
+        for link in [
+            "https://docs.google.com/spreadsheets/d/abc/edit#gid=1",
+            "https://docs.google.com/spreadsheets/u/1/d/abc/edit",
+        ] {
+            assert_eq!(document_target(link).as_deref(), Some(link));
+        }
+        assert_eq!(
+            document_target("https://docs.google.com/document/d/abc/edit"),
+            None
+        );
+        assert_eq!(
+            document_target("https://docs.google.com/spreadsheets/u/1/"),
+            None
+        );
+    }
     #[test]
     fn switch_in_place() {
         for (link, slot) in [

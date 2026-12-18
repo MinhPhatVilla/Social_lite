@@ -313,10 +313,11 @@ impl AppId {
     pub const fn init_scripts(self) -> &'static [&'static str] {
         match self {
             Self::Threads => &[SHARED_CONTENT_SCRIPT, THREADS_EDITOR_SCRIPT],
-            Self::TikTok | Self::Sheets | Self::Spotify | Self::ChatGpt | Self::Gmail => {
+            Self::Spotify => &[SHARED_CONTENT_SCRIPT, include_str!("spotify.js")],
+            Self::TikTok | Self::Sheets | Self::ChatGpt | Self::Gmail => {
                 &[SHARED_CONTENT_SCRIPT]
             }
-            Self::Zalo => &[SHARED_CONTENT_SCRIPT, ZALO_ADBLOCK_SCRIPT],
+            Self::Zalo => &[SHARED_CONTENT_SCRIPT, ZALO_ADBLOCK_SCRIPT, include_str!("zalo-group.js")],
             Self::YouTube => &[SHARED_CONTENT_SCRIPT, YOUTUBE_ADBLOCK_SCRIPT],
             Self::Messenger | Self::Facebook => &[SHARED_CONTENT_SCRIPT, FACEBOOK_ADBLOCK_SCRIPT],
         }

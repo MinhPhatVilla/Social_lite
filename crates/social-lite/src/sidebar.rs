@@ -803,7 +803,10 @@ fn tooltip_for_action(
                     AppId::YouTube | AppId::Spotify => {
                         "Đang mở • Tự giữ khi phát nhạc • Chuột phải để đóng (0 MB)"
                     }
-                    AppId::Sheets | AppId::ChatGpt | AppId::Gmail => {
+                    AppId::Sheets => {
+                        "Ctrl + lăn chuột để thu phóng • Ctrl + 0 về 100%"
+                    }
+                    AppId::ChatGpt | AppId::Gmail => {
                         "Giữ tab khi dọn RAM • Chuột phải để đóng"
                     }
                     AppId::Facebook | AppId::TikTok | AppId::Threads => {
@@ -1087,10 +1090,19 @@ fn update_sidebar_tooltip(sidebar_hwnd: HWND, text: &str) {
     }
 }
 
+// Match the WebView2 reset shortcut while native chrome has keyboard focus.
+pub fn reset_sheets_zoom(vk: u32) -> bool {
+    if vk != 0x30 || current_snapshot().active != Some(AppId::Sheets) {
+        return false;
+    }
+    UI_PROXY.get().is_some_and(|p| p.send_event(UserEvent::ResetSheetsZoom).is_ok())
+}
+
 fn handle_common_keydown(wparam: WPARAM) -> bool {
     let vk = wparam as u32;
     let ctrl_down = crate::ctrl_only();
     if ctrl_down {
+        if reset_sheets_zoom(vk) { return true; }
         let app = AppId::from_vk(vk);
         if let Some(target) = app {
             crate::request_tab_switch(target);

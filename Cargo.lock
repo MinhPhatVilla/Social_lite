@@ -1093,7 +1093,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "lite-core"
-version = "2.0.3"
+version = "2.0.5"
 dependencies = [
  "serde_json",
  "sha2",
@@ -2016,7 +2016,7 @@ checksum = "149309498a5f7334b12ddae0cad8aba81ce785fe91755068867e017cf98fee46"
 
 [[package]]
 name = "social-lite"
-version = "2.0.3"
+version = "2.0.5"
 dependencies = [
  "lite-core",
  "tao",

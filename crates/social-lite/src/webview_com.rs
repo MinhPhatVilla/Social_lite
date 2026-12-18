@@ -21,6 +21,16 @@ use wry::{WebView, WebViewExtWindows};
 use crate::apps::{AppId, TRUSTED_PERMISSION_DOMAINS};
 use crate::UserEvent;
 
+fn spotify_autoplay(app: AppId, uri: &str, kind: COREWEBVIEW2_PERMISSION_KIND) -> bool {
+    app == AppId::Spotify
+        && kind == COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY
+        && url::Url::parse(uri).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.host_str() == Some("open.spotify.com")
+                && url.port().is_none()
+        })
+}
+
 /// Attaches native WebView2 COM event handlers for:
 /// 1. Native Chromium network-level Ad & Tracker blocker (`WebResourceRequested`)
 /// 2. Fullscreen transitions (YouTube / Facebook video fullscreen)
@@ -118,6 +128,9 @@ pub fn attach_com_handlers(
                 let mut uri_ptr = PWSTR::null();
                 if args.Uri(&mut uri_ptr).is_ok() {
                     let uri = take_pwstr(uri_ptr);
+                    if spotify_autoplay(app, &uri, kind) {
+                        return args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
+                    }
                     if let Some(host) = extract_url_host(&uri) {
                         if app.uses_trusted_permissions()
                             && host_matches_any(&host, TRUSTED_PERMISSION_DOMAINS)
@@ -294,6 +307,34 @@ pub fn resume(webview: &WebView) {
             if unsafe { wv3.IsSuspended(&mut suspended).is_ok() && suspended.as_bool() } {
                 let _ = unsafe { wv3.Resume() };
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spotify_playback_does_not_grant_device_access() {
+        let uri = "https://open.spotify.com/track/example";
+        let autoplay = COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY;
+        assert!(spotify_autoplay(AppId::Spotify, uri, autoplay));
+        assert!(!spotify_autoplay(AppId::Sheets, uri, autoplay));
+        for other in [
+            "http://open.spotify.com/",
+            "https://open.spotify.com.evil.test/",
+            "https://accounts.spotify.com/",
+            "https://open.spotify.com:8000/",
+        ] {
+            assert!(!spotify_autoplay(AppId::Spotify, other, autoplay));
+        }
+        for kind in [
+            COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+            COREWEBVIEW2_PERMISSION_KIND_CAMERA,
+            COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
+        ] {
+            assert!(!spotify_autoplay(AppId::Spotify, uri, kind));
         }
     }
 }
